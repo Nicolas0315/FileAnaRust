@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["core", "cli", "app"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+[profile.dev]
+# The VM is small; keep debug builds lean.
+debug = 1
+
+# gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 references libc::ENOATTR, which
+# current libc removed on Linux. Vendored 0.2.3 with a one-line cfg fix
+# (ENODATA on Linux/Android) under vendor/xattr.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
