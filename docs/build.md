@@ -13,6 +13,8 @@ The binaries are in `target/release/` as `fm-app` and `fm-cli`, with an `.exe` e
 
 Install the Xcode Command Line Tools with `xcode-select --install`. The desktop application uses Metal.
 
+Run a local build from Terminal with `target/release/fm-app`. The CI archive also includes a double-clickable `FileAnaRust.app` and a separate `fm-cli`. macOS Gatekeeper may block the downloaded bundle because it has no Developer ID signature or notarization. Use the local Terminal build if Gatekeeper blocks the CI copy.
+
 ## Windows
 
 Install the MSVC Rust toolchain and Visual Studio Build Tools with the **Desktop development with C++** workload and Windows SDK. The Windows build uses Direct3D 11. The GPUI release build requires the SDK's x64 `fxc.exe`.

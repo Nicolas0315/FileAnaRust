@@ -52,8 +52,22 @@ jobs:
       - name: Build release binaries
         run: cargo +stable build --locked --release --workspace
 
-      - name: Stage macOS and Linux archives
-        if: runner.os != 'Windows'
+      - name: Stage macOS app and CLI
+        if: runner.os == 'macOS'
+        env:
+          ARTIFACT_NAME: ${{ matrix.artifact }}
+        shell: bash
+        run: |
+          bundle='stage/FileAnaRust.app/Contents'
+          mkdir -p "$bundle/MacOS" dist
+          plutil -lint packaging/macos/Info.plist
+          cp packaging/macos/Info.plist "$bundle/"
+          cp target/release/fm-app "$bundle/MacOS/"
+          cp target/release/fm-cli README.md stage/
+          tar -czf "dist/$ARTIFACT_NAME.tar.gz" -C stage FileAnaRust.app fm-cli README.md
+
+      - name: Stage Linux archive
+        if: runner.os == 'Linux'
         env:
           ARTIFACT_NAME: ${{ matrix.artifact }}
         shell: bash
