@@ -1,5 +1,7 @@
 //! GPUI front end for FileAnaRust.
 
+mod disk;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -34,8 +36,8 @@ fn kind_color(kind: Kind) -> u32 {
 }
 
 fn button(
-    id: &'static str,
-    label: &'static str,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
     enabled: bool,
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -55,10 +57,12 @@ fn button(
                 .hover(|style| style.bg(rgb(0x24354a)))
                 .on_click(on_click)
         })
-        .child(label)
+        .child(div().truncate().child(label.into()))
 }
 
 struct TreemapApp {
+    disks: Entity<disk::DiskView>,
+    show_disks: bool,
     requested: Option<PathBuf>,
     scan: Option<ScanReport>,
     pending: Option<Arc<AtomicBool>>,
@@ -75,6 +79,8 @@ struct TreemapApp {
 impl TreemapApp {
     fn new(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut app = Self {
+            disks: cx.new(|_| disk::DiskView::new(PathBuf::from("."))),
+            show_disks: false,
             requested: None,
             scan: None,
             pending: None,
@@ -118,7 +124,12 @@ impl TreemapApp {
                 }
                 this.pending = None;
                 match result {
-                    Ok(report) => this.replace_scan(report),
+                    Ok(report) => {
+                        this.replace_scan(report);
+                        if this.show_disks {
+                            this.update_benchmark_directory(cx);
+                        }
+                    }
                     Err(error) => {
                         this.status = Some(format!("Scan failed for {}: {error}", path.display()));
                     }
@@ -197,6 +208,14 @@ impl TreemapApp {
         self.current_node()
             .filter(|node| node.is_dir)
             .map(|node| node.path.as_path())
+    }
+
+    fn update_benchmark_directory(&self, cx: &mut Context<Self>) {
+        if let Some(directory) = self.selected_directory() {
+            self.disks.update(cx, |disks, cx| {
+                disks.set_default_directory(directory, cx);
+            });
+        }
     }
 
     fn click_entry(
@@ -645,10 +664,47 @@ impl Drop for TreemapApp {
 
 impl Render for TreemapApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .p_3()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(button(
+                "analysis-tab",
+                "Analysis",
+                true,
+                !self.show_disks,
+                cx.listener(|this, _, _, cx| {
+                    this.show_disks = false;
+                    cx.notify();
+                }),
+            ))
+            .child(button(
+                "disks-tab",
+                "Disks",
+                true,
+                self.show_disks,
+                cx.listener(|this, _, _, cx| {
+                    this.show_disks = true;
+                    this.update_benchmark_directory(cx);
+                    cx.notify();
+                }),
+            ));
+        let content = if self.show_disks {
+            self.disks.clone().into_any_element()
+        } else {
+            self.render_analysis(window, cx).into_any_element()
+        };
         div()
             .size_full()
             .flex()
-            .child(self.render_analysis(window, cx))
+            .flex_col()
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(TEXT))
+            .child(tabs)
+            .child(content)
     }
 }
 

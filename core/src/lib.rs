@@ -4,6 +4,8 @@
 //! - Squarified treemap layout as a pure function.
 //! - A mark list (data model only; no file operations).
 
+pub mod disk;
+
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};

@@ -1,11 +1,16 @@
 //! fm-cli: headless file analysis.
-//! Usage: fm-cli [path]   (default: current directory)
+//! Usage: fm-cli [path] | disk health | disk benchmark [directory]
+
+mod disk;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 fn main() {
+    if let Some(code) = disk::handle(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     let root = std::env::args_os()
         .nth(1)
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
