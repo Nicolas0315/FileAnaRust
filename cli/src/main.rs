@@ -1,10 +1,16 @@
 //! fm-cli: headless proof of fm-core.
 //! Usage: fm-cli [path]   (default: current directory)
 
+mod disk;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() {
+    if let Some(code) = disk::handle(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
+
     let arg = std::env::args().nth(1).unwrap_or_else(|| ".".to_string());
     let root = PathBuf::from(&arg);
 

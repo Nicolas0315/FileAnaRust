@@ -7,6 +7,8 @@
 //! - The side panel is the review list. There is NO deletion in the PoC:
 //!   marking is a data model only.
 
+mod disk;
+
 use std::path::{Path, PathBuf};
 
 use fm_core::{human_size, squarify, Kind, MarkList, Node, Rect};
@@ -191,6 +193,16 @@ impl Render for TreemapApp {
                         }),
                     )
                     .child(if self.mark_mode { "Mark: ON" } else { "Mark: OFF" }),
+            )
+            .child(
+                div()
+                    .id("open-disk-tools")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .bg(rgb(0x3a3a44))
+                    .rounded(px(4.0))
+                    .on_click(cx.listener(|this, _, _, cx| disk::open(this.current.clone(), cx)))
+                    .child("Disk tools"),
             )
             .child(div().child(format!(
                 "{} - {} total, {} marked ({})",
