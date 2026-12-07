@@ -1,11 +1,13 @@
-//! fm-core: UI-independent core for the file-manager PoC.
+//! fm-core: UI-independent file analysis.
 //!
 //! - Parallel directory scanning into a size-aggregated tree.
 //! - Squarified treemap layout as a pure function.
 //! - A mark list (data model only; no file operations).
 
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 /// Coarse file classification, derived from the extension.
@@ -32,19 +34,18 @@ impl Kind {
             .unwrap_or("")
             .to_ascii_lowercase();
         match ext.as_str() {
-            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "mjs" | "go" | "c" | "h" | "cc"
-            | "cpp" | "hpp" | "java" | "kt" | "swift" | "rb" | "php" | "sh" | "zsh"
-            | "toml" | "html" | "css" | "scss" => Kind::Code,
-            "md" | "txt" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx"
-            | "csv" | "odt" | "epub" | "rtf" => Kind::Doc,
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "avif" | "bmp" | "ico"
-            | "heic" | "tif" | "tiff" => Kind::Image,
+            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "mjs" | "go" | "c" | "h" | "cc" | "cpp"
+            | "hpp" | "java" | "kt" | "swift" | "rb" | "php" | "sh" | "zsh" | "toml" | "html"
+            | "css" | "scss" => Kind::Code,
+            "md" | "txt" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "csv"
+            | "odt" | "epub" | "rtf" => Kind::Doc,
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "avif" | "bmp" | "ico" | "heic"
+            | "tif" | "tiff" => Kind::Image,
             "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "mpg" | "mpeg" => Kind::Video,
-            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "aif" | "aiff" => {
-                Kind::Audio
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "aif" | "aiff" => Kind::Audio,
+            "zip" | "tar" | "gz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "dmg" | "iso" | "tgz" => {
+                Kind::Archive
             }
-            "zip" | "tar" | "gz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "dmg" | "iso"
-            | "tgz" => Kind::Archive,
             _ => Kind::Other,
         }
     }
@@ -95,107 +96,160 @@ impl Node {
     }
 }
 
-struct FlatEntry {
-    depth: usize,
-    path: PathBuf,
-    size: u64,
-    kind: Kind,
-    mtime: Option<SystemTime>,
-    is_dir: bool,
+/// A completed scan, including bounded samples of any omissions.
+#[derive(Debug)]
+pub struct ScanReport {
+    pub root: Node,
+    pub issue_count: usize,
+    pub issues: Vec<ScanIssue>,
 }
 
-/// Scan `root` in parallel and return the aggregated tree.
-///
-/// Unreadable entries are skipped. Symlinks are not followed.
-pub fn scan(root: &Path) -> std::io::Result<Node> {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut flat: Vec<FlatEntry> = Vec::new();
+#[derive(Debug)]
+pub struct ScanIssue {
+    pub path: PathBuf,
+    pub message: String,
+}
 
-    for entry in jwalk::WalkDir::new(&root).skip_hidden(false) {
+#[derive(Default)]
+struct ScanIssues {
+    count: usize,
+    samples: Vec<ScanIssue>,
+}
+
+impl ScanIssues {
+    fn record(&mut self, path: &Path, error: impl std::fmt::Display) {
+        self.count += 1;
+        if self.samples.len() < 20 {
+            self.samples.push(ScanIssue {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            });
+        }
+    }
+}
+
+/// Scan a file or directory and return its size-aggregated tree.
+/// Use [`scan_report`] to inspect omitted entries.
+pub fn scan(root: &Path) -> io::Result<Node> {
+    Ok(scan_report(root, &AtomicBool::new(false))?.root)
+}
+
+/// Scan in parallel without following nested symlinks. Sizes are logical bytes.
+/// A cancelled scan returns [`io::ErrorKind::Interrupted`] instead of a partial snapshot.
+/// Failure to read the root is fatal. Descendant errors are counted and sampled.
+pub fn scan_report(root: &Path, cancelled: &AtomicBool) -> io::Result<ScanReport> {
+    check_cancelled(cancelled)?;
+    let root = root.canonicalize()?;
+    let walk = jwalk::WalkDir::new(&root)
+        .skip_hidden(false)
+        .sort(true)
+        .follow_links(false);
+    #[cfg(windows)]
+    let walk = walk.process_read_dir(|depth, _, _, entries| {
+        if depth.is_some() {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            for entry in entries.iter_mut().filter_map(|entry| entry.as_mut().ok()) {
+                // Junctions can have the directory bit and create cycles.
+                if entry.read_children_path.is_some()
+                    && std::fs::symlink_metadata(entry.path()).map_or(true, |metadata| {
+                        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    })
+                {
+                    entry.read_children_path = None;
+                }
+            }
+        }
+    });
+
+    let mut issues = ScanIssues::default();
+    let mut ancestors: Vec<Node> = Vec::new();
+    for entry in walk {
+        check_cancelled(cancelled)?;
         let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
+            Ok(entry) => entry,
+            Err(error) if error.depth() == 0 || error.is_busy() => return Err(error.into()),
+            Err(error) => {
+                let parent = ancestors
+                    .get(error.depth().saturating_sub(1))
+                    .map_or(root.as_path(), |node| node.path.as_path());
+                issues.record(error.path().unwrap_or(parent), &error);
+                continue;
+            }
         };
+        let depth = entry.depth();
+        let file_type = entry.file_type();
         let path = entry.path();
-        let is_dir = entry.file_type().is_dir();
-        let md = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
+        if let Some(error) = entry.read_children_error {
+            if depth == 0 {
+                return Err(error.into());
+            }
+            issues.record(&path, &error);
+        }
+        while ancestors.len() > depth {
+            finish_child(&mut ancestors);
+        }
+        if depth > 0 && ancestors.last().map(|node| node.path.as_path()) != path.parent() {
+            // A parent vanished or its metadata changed during traversal.
+            continue;
+        }
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if depth == 0 => return Err(error),
+            Err(error) => {
+                issues.record(&path, error);
+                continue;
+            }
         };
-        let size = if is_dir { 0 } else { md.len() };
-        flat.push(FlatEntry {
-            depth: entry.depth(),
+        if metadata.file_type() != file_type {
+            let message = "file type changed during scan";
+            if depth == 0 {
+                return Err(io::Error::other(message));
+            }
+            issues.record(&path, message);
+            continue;
+        }
+        let is_dir = metadata.is_dir();
+        ancestors.push(Node {
+            name: path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            size: if is_dir { 0 } else { metadata.len() },
             kind: Kind::from_path(&path, is_dir),
-            mtime: md.modified().ok(),
-            path,
-            size,
+            mtime: metadata.modified().ok(),
             is_dir,
+            path,
+            children: Vec::new(),
         });
     }
 
-    if flat.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "scan produced no entries",
-        ));
+    check_cancelled(cancelled)?;
+    while ancestors.len() > 1 {
+        finish_child(&mut ancestors);
     }
-
-    // Sort by path only: a parent path is a prefix of its children's paths,
-    // so path order groups each subtree contiguously, parent first.
-    flat.sort_by(|a, b| a.path.cmp(&b.path));
-
-    // Build the tree with a stack keyed by depth.
-    fn make_node(e: &FlatEntry) -> Node {
-        Node {
-            name: e
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| e.path.to_string_lossy().into_owned()),
-            path: e.path.clone(),
-            size: e.size,
-            kind: e.kind,
-            mtime: e.mtime,
-            is_dir: e.is_dir,
-            children: Vec::new(),
-        }
-    }
-
-    let root_depth = flat[0].depth;
-    let mut root_node = make_node(&flat[0]);
-    // Stack of indices paths into the tree via raw pointers is unsafe;
-    // instead build recursively from the sorted flat list.
-    fn build(flat: &[FlatEntry], idx: &mut usize, parent_depth: usize) -> Node {
-        let mut node = make_node(&flat[*idx]);
-        *idx += 1;
-        while *idx < flat.len() && flat[*idx].depth > parent_depth {
-            let child = build(flat, idx, flat[*idx].depth);
-            node.children.push(child);
-        }
-        node
-    }
-    let mut idx = 1; // root consumed
-    while idx < flat.len() && flat[idx].depth > root_depth {
-        let child_depth = flat[idx].depth;
-        let child = build(&flat, &mut idx, child_depth);
-        root_node.children.push(child);
-    }
-
-    aggregate(&mut root_node);
-    Ok(root_node)
+    Ok(ScanReport {
+        root: ancestors
+            .pop()
+            .ok_or_else(|| io::Error::other("scan produced no entries"))?,
+        issue_count: issues.count,
+        issues: issues.samples,
+    })
 }
 
-/// Recompute directory subtree sizes bottom-up.
-fn aggregate(node: &mut Node) -> u64 {
-    if !node.is_dir {
-        return node.size;
+fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
     }
-    let mut total = 0u64;
-    for c in &mut node.children {
-        total += aggregate(c);
-    }
-    node.size = total;
-    total
+    Ok(())
+}
+
+fn finish_child(ancestors: &mut Vec<Node>) {
+    let child = ancestors.pop().expect("child on traversal stack");
+    let parent = ancestors.last_mut().expect("parent on traversal stack");
+    parent.size = parent.size.saturating_add(child.size);
+    parent.children.push(child);
 }
 
 /// Collect (path, subtree size) for every directory, sorted descending.
@@ -210,7 +264,7 @@ pub fn largest_dirs(root: &Node, limit: usize) -> Vec<(PathBuf, u64)> {
         }
     }
     walk(root, &mut out);
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     out.truncate(limit);
     out
 }
@@ -261,11 +315,7 @@ fn layout_into(node: &Node, rect: Rect, out: &mut Vec<LeafRect>) {
         }
         return;
     }
-    let items: Vec<&Node> = node
-        .children
-        .iter()
-        .filter(|c| c.size > 0)
-        .collect();
+    let items: Vec<&Node> = node.children.iter().filter(|c| c.size > 0).collect();
     if items.is_empty() {
         return;
     }
@@ -282,7 +332,14 @@ fn layout_into(node: &Node, rect: Rect, out: &mut Vec<LeafRect>) {
 pub fn squarify(weights: &[f64], rect: Rect) -> Vec<Rect> {
     let total: f64 = weights.iter().sum();
     if total <= 0.0 || rect.area() <= 0.0 {
-        return weights.iter().map(|_| Rect { w: 0.0, h: 0.0, ..rect }).collect();
+        return weights
+            .iter()
+            .map(|_| Rect {
+                w: 0.0,
+                h: 0.0,
+                ..rect
+            })
+            .collect();
     }
     let scale = rect.area() / total;
     let areas: Vec<f64> = weights.iter().map(|w| w * scale).collect();
@@ -327,7 +384,12 @@ pub fn squarify(weights: &[f64], rect: Rect) -> Vec<Rect> {
             let mut x = free.x;
             for &j in &row {
                 let w = areas[j] / row_h.max(f64::MIN_POSITIVE);
-                result[j] = Rect { x, y: free.y, w, h: row_h };
+                result[j] = Rect {
+                    x,
+                    y: free.y,
+                    w,
+                    h: row_h,
+                };
                 x += w;
             }
             free.y += row_h;
@@ -338,7 +400,12 @@ pub fn squarify(weights: &[f64], rect: Rect) -> Vec<Rect> {
             let mut y = free.y;
             for &j in &row {
                 let h = areas[j] / row_w.max(f64::MIN_POSITIVE);
-                result[j] = Rect { x: free.x, y, w: row_w, h };
+                result[j] = Rect {
+                    x: free.x,
+                    y,
+                    w: row_w,
+                    h,
+                };
                 y += h;
             }
             free.x += row_w;
@@ -409,6 +476,26 @@ impl MarkList {
         self.marked.is_empty()
     }
 
+    /// Keep explicit marks that are still present in the replacement scan.
+    pub fn retain_present(&mut self, root: &Node) {
+        self.marked.retain(|path| root.find(path).is_some());
+    }
+
+    /// Logical bytes covered by marks. A marked ancestor already contains its descendants.
+    pub fn covered_size(&self, root: &Node) -> u64 {
+        self.marked
+            .iter()
+            .filter(|path| !self.has_marked_ancestor(path))
+            .filter_map(|path| root.find(path))
+            .fold(0u64, |total, node| total.saturating_add(node.size))
+    }
+
+    pub fn has_marked_ancestor(&self, path: &Path) -> bool {
+        path.ancestors()
+            .skip(1)
+            .any(|parent| self.is_marked(parent))
+    }
+
     /// Marked paths, sorted for stable display.
     pub fn sorted(&self) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = self.marked.iter().cloned().collect();
@@ -438,11 +525,7 @@ mod tests {
     use std::fs;
 
     fn fixture_tree(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "fm-core-test-{}-{}",
-            std::process::id(),
-            tag
-        ));
+        let dir = std::env::temp_dir().join(format!("fm-core-test-{}-{}", std::process::id(), tag));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("a/sub")).unwrap();
         fs::create_dir_all(dir.join("b")).unwrap();
@@ -459,6 +542,7 @@ mod tests {
         let root = scan(&dir).unwrap();
         assert_eq!(root.size, 1450);
         assert_eq!(root.file_count(), 4);
+        let dir = dir.canonicalize().unwrap();
         let a = root.find(&dir.join("a")).unwrap();
         assert_eq!(a.size, 400);
         let sub = root.find(&dir.join("a/sub")).unwrap();
@@ -486,7 +570,12 @@ mod tests {
     fn treemap_conserves_area_and_does_not_overlap() {
         let dir = fixture_tree("tree");
         let root = scan(&dir).unwrap();
-        let rect = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        };
         let leaves = layout(&root, rect);
         assert_eq!(leaves.len(), 4);
         let total: f64 = leaves.iter().map(|l| l.rect.area()).sum();
@@ -510,7 +599,15 @@ mod tests {
 
     #[test]
     fn squarify_proportional_areas() {
-        let rects = squarify(&[1.0, 1.0, 2.0], Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 });
+        let rects = squarify(
+            &[1.0, 1.0, 2.0],
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 100.0,
+            },
+        );
         assert_eq!(rects.len(), 3);
         let areas: Vec<f64> = rects.iter().map(|r| r.area()).collect();
         assert!((areas[0] - 2500.0).abs() < 1.0);
@@ -526,6 +623,73 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert!(!m.toggle(p));
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn nested_marks_cover_bytes_once_and_keep_explicit_descendants() {
+        let dir = fixture_tree("marks");
+        let root = scan(&dir).unwrap();
+        let parent = root.path.join("a");
+        let child = parent.join("sub/f2.png");
+        let mut marks = MarkList::new();
+        marks.toggle(&parent);
+        marks.toggle(&child);
+        marks.toggle(&root.path.join("b"));
+        assert_eq!(marks.covered_size(&root), 1400);
+        assert!(marks.has_marked_ancestor(&child));
+
+        marks.toggle(&parent);
+        assert!(marks.is_marked(&child));
+        assert_eq!(marks.covered_size(&root), 1300);
+
+        fs::remove_file(&child).unwrap();
+        marks.retain_present(&scan(&dir).unwrap());
+        assert!(!marks.is_marked(&child));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scan_reports_cancellation_and_missing_root() {
+        let dir = fixture_tree("scan-errors");
+        let report = scan_report(&dir, &AtomicBool::new(false)).unwrap();
+        assert_eq!(report.issue_count, 0);
+        assert!(report.issues.is_empty());
+        assert_eq!(
+            scan_report(&dir, &AtomicBool::new(true))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            scan(&dir.join("missing")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_unreadable_subdirectory_without_following_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = fixture_tree("partial");
+        let restricted = dir.join("a");
+        symlink(&dir, dir.join("loop")).unwrap();
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::read_dir(&restricted).is_err();
+        let result = scan_report(&dir, &AtomicBool::new(false));
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let report = result.unwrap();
+        let link = report.root.find(&report.root.path.join("loop")).unwrap();
+        assert!(!link.is_dir);
+        assert!(link.children.is_empty());
+        if denied {
+            assert_eq!(report.issue_count, 1);
+            assert_eq!(report.issues[0].path, report.root.path.join("a"));
+            assert_eq!(report.root.find(&report.issues[0].path).unwrap().size, 0);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

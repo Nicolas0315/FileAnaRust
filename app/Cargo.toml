@@ -11,3 +11,8 @@ path = "src/main.rs"
 [dependencies]
 fm-core = { path = "../core" }
 gpui = "0.2"
+
+# Compile the Metal shaders on launch so macOS builds also work with
+# Command Line Tools when the separate Metal compiler is unavailable.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "0.2", features = ["runtime_shaders"] }
