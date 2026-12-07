@@ -1,98 +1,44 @@
-# file-manager-poc — Rust + GPUI file-manager PoC
+# FileAnaRust
 
-A minimal proof of concept combining two ideas:
+FileAnaRust is a Rust desktop application for inspecting folder sizes, reviewing cleanup candidates, and checking storage health and performance. Its GPUI desktop app and CLI share the scanning and disk diagnostics in `fm-core`.
 
-- **disktree** (tobi/disktree, MIT): treemap disk visualization and a
-  mark → review → commit flow for safe cleanup.
-- **rustyfiles** (gelenmedya/rustyfiles, MIT): a non-blocking, index-driven
-  file manager.
+## Build and run
 
-The PoC proves the UI-independent core plus one GPUI screen. All code here is
-fresh and small; the reference projects were consulted for the treemap
-approach only.
+Follow the [build instructions](docs/build.md) for macOS, Windows, or Linux and for downloading native CI builds. To run from a local checkout after installing the platform prerequisites:
 
-## Layout
-
-```
-core/   fm-core library (no UI dependencies)
-  - parallel scanner (jwalk): path, size, kind (from extension), mtime
-  - subtree size aggregation, largest-dirs query
-  - squarified treemap layout as a pure function (fm_core::squarify / layout)
-  - MarkList: a set of marked paths — data model only, no file operations
-cli/    fm-cli binary: headless proof of the core
-app/    fm-app binary: GPUI window with the treemap
-vendor/ vendored xattr 0.2.3 with a one-line fix (see "Build notes")
+```sh
+cargo +stable run --locked -p fm-app
+cargo +stable run --locked -p fm-app -- /path/to/folder
 ```
 
-## The app (fm-app)
+### Analysis
 
-- Scans a path argument (default `.`) and renders the current directory's
-  children as a squarified treemap, colored by kind, labeled with name + size.
-- Click a directory rect to drill in; **Up** in the header goes back.
-- Ctrl/Cmd-click a rect — or toggle **Mark: ON** and click — to mark/unmark.
-- The side panel is the review list: marked paths, sizes, and totals.
-- **There is deliberately no deletion (nor move/copy) in the PoC.**
-  Mark and review only, mirroring disktree's mark → review → commit shape
-  with the commit step left out.
+Choose a folder to scan, or supply it at launch. The scan runs in the background and can be cancelled or repeated. The treemap and size-sorted list show the current folder's entries, with navigation to subfolders. The review panel reports filesystem errors from incomplete scans.
 
-## Build & test results (this VM, 2026-12-06)
+Use **Mark items** or Ctrl/Cmd-click to mark entries for review. A marked child is included once in the covered size when its parent is also marked. Marks are review-only and the app performs no cleanup operations.
 
-Toolchain: `cargo 1.100.1` / `rustc 1.100.1` (via `~/.cargo/bin`).
-Builds were run with `CARGO_BUILD_JOBS=2` to fit the small VM.
+Sizes are logical file lengths. Sparse files, hard links, and filesystem compression can make these totals differ from the allocated or reclaimable space reported by the filesystem. Directory symlinks are not followed.
 
-| Command | Result |
-|---|---|
-| `cargo test --workspace` | **ok** — fm-core: 6 passed, 0 failed (scanner aggregation on a temp fixture tree, largest-dirs order, treemap area conservation + non-overlap, squarify proportions, mark toggle, kind classification) |
-| `cargo build --workspace` | **ok** — `target/debug/fm-cli` (8.7 MB) and `target/debug/fm-app` (321 MB, debug) produced |
-| `cargo build --release -p fm-cli` | **ok** |
+### Disks
 
-### CLI measurement — `fm-cli /home/hatch/workspace`
+**Drive health** discovers devices and reads the selected drive using [smartmontools](https://www.smartmontools.org/) (version 7 or newer). Install it separately for this feature:
 
-| Build | Files | Dirs | Total size | Scan time |
-|---|---|---|---|---|
-| debug | 121,453 | 22,893 | 93.2 GiB (100,046,470,906 B) | 23.34 s (cold cache) |
-| release | 121,595 | 22,974 | 93.2 GiB (100,055,672,583 B) | **4.34 s** |
+- macOS with Homebrew: `brew install smartmontools`
+- Debian and Ubuntu: `sudo apt install smartmontools`
+- Windows: install smartmontools from its distribution and make sure `smartctl.exe` can be located
 
-(Counts differ slightly between runs because the tree itself changed —
-this workspace's own `target/` grew in between.) The scan is I/O-bound:
-in the debug run, wall time was 23.4 s against ~1.4 s user CPU.
+FileAnaRust checks `PATH` and common install locations. Available fields depend on the drive, controller, and OS permissions. The view reports access errors and partial reads and displays the health result, model, firmware, temperature, power-on time, SATA SMART attributes, or NVMe wear and error counters when reported. SMART queries are read-only and the application does not elevate privileges. USB bridges, RAID controllers, and virtual disks may not expose the underlying drive's SMART data.
 
-Top of the release run's output, for flavor: the largest subtree was
-`viszcham-review-2026-12-01` at 79.6 GiB, almost all of it a Rust
-`target/debug` directory — exactly the class of thing the mark/review
-flow is meant to surface.
+**Benchmark** measures I/O through the filesystem at the chosen folder. It starts only when you select **Run benchmark**, writes a 64 MiB temporary file on that volume, and releases it after the run. The benchmark reports sequential 1 MiB and random 4 KiB read/write throughput in MiB/s and random IOPS at queue depth one. It includes a final sync in each write measurement. Reads may come from the OS cache, so the results describe observed filesystem I/O and can differ from raw device throughput.
 
-## Build notes
+### CLI
 
-- **GPUI source**: `gpui = "0.2"` from crates.io — Zed now publishes the
-  gpui crate there (resolved to 0.2.2), so no git clone of the zed
-  monorepo was needed. (Current disktree likewise takes GPUI from
-  crates.io, via gpui-kit 0.6.6.)
-- **xattr patch**: gpui 0.2.2 → gpui_http_client → zed-async-tar →
-  xattr 0.2.3, which references `libc::ENOATTR`; current libc (0.2.191)
-  removed that constant on Linux, and libc cannot be pinned down
-  (rustix requires `^0.2.182`). xattr 0.2.3 is vendored under `vendor/`
-  with a one-line cfg fix (use `ENODATA` on Linux/Android) and wired in
-  via `[patch.crates-io]` in the workspace `Cargo.toml`.
-- **System packages installed via apt for the GPUI build**:
-  `libfontconfig1-dev`, `libfreetype-dev`, `libvulkan-dev`,
-  `libxkbcommon-x11-dev`. Already present and used: `libxkbcommon-dev`,
-  `libwayland-dev`, `libasound2-dev`, `libx11-dev`, `libxcb1-dev`,
-  `libudev-dev`, `pkg-config`. The final link failed once with
-  `unable to find library -lxkbcommon-x11` before the last package went in;
-  after that the workspace build passed.
+Without arguments, `fm-cli` scans the current directory and prints logical size, file and directory counts, scan time, and the largest subfolders. Pass an explicit path to scan somewhere else.
 
-## What is NOT proven
+```sh
+cargo +stable run --locked -p fm-cli -- /path/to/folder
+cargo +stable run --locked -p fm-cli -- disk health
+cargo +stable run --locked -p fm-cli -- disk benchmark /path/to/writable/folder
+```
 
-- **GUI runtime.** This VM has no display or GPU. Running
-  `target/debug/fm-app <dir>` gets through the scan and GPUI startup and
-  then stops at window creation with
-  `neither DISPLAY nor WAYLAND_DISPLAY is set` (panic at the
-  `open_window` unwrap, app/src/main.rs) — i.e. the binary works up to
-  the platform boundary, but rendering, drill-down, and marking have
-  never been exercised on a real display. Run it on a Mac or a Linux
-  desktop to verify the interaction.
-- Treemap rendering is one directory level at a time (drill-down model),
-  not disktree's fully-nested mosaic.
-- No incremental index, no fs watching, no copy/move engine yet —
-  those are the rustyfiles-side next steps if this goes further.
+`disk health` reads discovered drives. `disk benchmark` defaults to the current directory when no folder is given.

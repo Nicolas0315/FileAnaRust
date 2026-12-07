@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fm_core::disk::{
     self, Benchmark, BenchmarkSample, Drive, DriveHealth, HealthStatus, Smartctl,
@@ -7,10 +7,7 @@ use fm_core::disk::{
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-const TEXT: u32 = 0xe5edf7;
-const MUTED: u32 = 0x9fb0c7;
-const SURFACE: u32 = 0x1c2638;
-const BACKGROUND: u32 = 0x111927;
+use crate::{button, BACKGROUND, MUTED, SURFACE, TEXT};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -26,6 +23,7 @@ pub struct DiskView {
     health_notice: Option<String>,
     inspecting: bool,
     directory: PathBuf,
+    directory_explicit: bool,
     choosing: bool,
     running: bool,
     benchmark: Option<Result<Benchmark, String>>,
@@ -41,9 +39,22 @@ impl DiskView {
             health_notice: None,
             inspecting: false,
             directory,
+            directory_explicit: false,
             choosing: false,
             running: false,
             benchmark: None,
+        }
+    }
+
+    pub fn set_default_directory(&mut self, directory: &Path, cx: &mut Context<Self>) {
+        if !self.directory_explicit
+            && !self.running
+            && !self.choosing
+            && self.directory != directory
+        {
+            self.directory = directory.to_owned();
+            self.benchmark = None;
+            cx.notify();
         }
     }
 
@@ -143,6 +154,7 @@ impl DiskView {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
                             view.directory = path;
+                            view.directory_explicit = true;
                             view.benchmark = None;
                         }
                     }
@@ -184,10 +196,13 @@ impl DiskView {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(
-                    button("refresh-smart", "Read SMART", false, !self.inspecting)
-                        .on_click(cx.listener(|view, _: &ClickEvent, _, cx| view.refresh(cx))),
-                )
+                .child(button(
+                    "refresh-smart",
+                    "Read SMART",
+                    !self.inspecting,
+                    false,
+                    cx.listener(|view, _, _, cx| view.refresh(cx)),
+                ))
                 .when(self.inspecting, |row| {
                     row.child(muted("Reading SMART data…"))
                 }),
@@ -206,15 +221,13 @@ impl DiskView {
                 drive.protocol.as_deref().unwrap_or("Drive"),
                 drive.name,
             );
-            panel = panel.child(
-                button(
-                    ("smart-drive", index),
-                    label,
-                    self.selected_drive == Some(index),
-                    !self.inspecting,
-                )
-                .on_click(cx.listener(move |view, _, _, cx| view.select_drive(index, cx))),
-            );
+            panel = panel.child(button(
+                ("smart-drive", index),
+                label,
+                !self.inspecting,
+                self.selected_drive == Some(index),
+                cx.listener(move |view, _, _, cx| view.select_drive(index, cx)),
+            ));
         }
         match &self.health {
             Some(Err(error)) => panel.child(muted(format!("SMART unavailable: {error}"))),
@@ -229,10 +242,10 @@ impl DiskView {
             .child(muted("Benchmark folder"))
             .child(div().child(self.directory.display().to_string()))
             .child(div().flex().flex_wrap().gap_3()
-                .child(button("benchmark-folder", "Choose folder", false, enabled)
-                    .on_click(cx.listener(|view, _, _, cx| view.choose_directory(cx))))
-                .child(button("run-benchmark", "Run benchmark", true, enabled)
-                    .on_click(cx.listener(|view, _, _, cx| view.run_benchmark(cx)))))
+                .child(button("benchmark-folder", "Choose folder", enabled, false,
+                    cx.listener(|view, _, _, cx| view.choose_directory(cx))))
+                .child(button("run-benchmark", "Run benchmark", enabled, true,
+                    cx.listener(|view, _, _, cx| view.run_benchmark(cx)))))
             .child(muted(format!(
                 "{BENCHMARK_FILE_MIB} MiB temporary file · {BENCHMARK_RANDOM_OPERATIONS} random operations per direction"
             )))
@@ -296,54 +309,29 @@ impl Render for DiskView {
                 div()
                     .flex()
                     .gap_2()
-                    .child(
-                        button(
-                            "health-tab",
-                            "Drive health",
-                            self.section == Section::Health,
-                            true,
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| {
+                    .child(button(
+                        "health-tab",
+                        "Drive health",
+                        true,
+                        self.section == Section::Health,
+                        cx.listener(|view, _, _, cx| {
                             view.section = Section::Health;
                             cx.notify();
-                        })),
-                    )
-                    .child(
-                        button(
-                            "benchmark-tab",
-                            "Benchmark",
-                            self.section == Section::Benchmark,
-                            true,
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| {
+                        }),
+                    ))
+                    .child(button(
+                        "benchmark-tab",
+                        "Benchmark",
+                        true,
+                        self.section == Section::Benchmark,
+                        cx.listener(|view, _, _, cx| {
                             view.section = Section::Benchmark;
                             cx.notify();
-                        })),
-                    ),
+                        }),
+                    )),
             )
             .child(content)
     }
-}
-
-fn button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    enabled: bool,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(rgb(if active { 0x2b5273 } else { SURFACE }))
-        .text_color(rgb(if enabled { TEXT } else { MUTED }))
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x345b7c)))
-        })
-        .child(label.into())
 }
 
 fn muted(text: impl Into<SharedString>) -> Div {
@@ -439,22 +427,4 @@ fn benchmark_row(
         }
     };
     table_row([label.into(), value(read), value(write)])
-}
-
-// The main application can also embed an Entity<DiskView> as a tab.
-pub fn open(directory: PathBuf, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
-    if let Err(error) = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("FileAnaRust · Disk tools".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        |_, cx| cx.new(|_| DiskView::new(directory)),
-    ) {
-        eprintln!("fm-app: unable to open disk tools: {error}");
-    }
 }
