@@ -1730,7 +1730,11 @@ dependencies = [
 name = "fm-core"
 version = "0.1.0"
 dependencies = [
+ "fastrand 2.5.0",
  "jwalk",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
