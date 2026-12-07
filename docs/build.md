@@ -37,4 +37,4 @@ The desktop application requires an X11 or Wayland session with a working Vulkan
 
 ## Downloading CI builds
 
-The [Desktop builds workflow](../.github/workflows/desktop.yml) builds and tests natively on macOS arm64, Windows x64, and Ubuntu Linux x64. Open a successful run in the repository's Actions tab to download the archive for your system. On macOS and Linux, extract the enclosed `.tar.gz` file to retain executable permissions. On Windows, extract the Actions archive and run the enclosed executables.
+The [Desktop builds workflow](../.github/workflows/desktop.yml) builds and tests natively on arm64 and x64 macOS, x64 Windows, and arm64 and x64 Ubuntu Linux. Open a successful run in the repository's Actions tab to download the archive for your system. On macOS and Linux, extract the enclosed `.tar.gz` file to retain executable permissions. On Windows, extract the Actions archive and run the enclosed executables.

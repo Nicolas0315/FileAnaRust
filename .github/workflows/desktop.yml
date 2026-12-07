@@ -20,10 +20,14 @@ jobs:
         include:
           - runner: macos-15
             artifact: FileAnaRust-macos-arm64
+          - runner: macos-15-intel
+            artifact: FileAnaRust-macos-x64
           - runner: windows-2025
             artifact: FileAnaRust-windows-x64
           - runner: ubuntu-24.04
             artifact: FileAnaRust-linux-x64
+          - runner: ubuntu-24.04-arm
+            artifact: FileAnaRust-linux-arm64
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
